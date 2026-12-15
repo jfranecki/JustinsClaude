@@ -4,7 +4,18 @@
 # (ffplay, mpv or mpg123), so Cave starts on the first chunk (about 1 s) instead
 # of after the whole render (about 15 s for a medium read). With none of those
 # installed it downloads the read first, then plays it.
+#
+# With --text, nothing goes to ElevenLabs and nothing plays (no credits, no API key
+# needed): the read is only capped, consumed and logged, because the skill shows it
+# on screen as the Aperture memo.
 set -euo pipefail
+
+TEXT_ONLY=0
+case "${1:-}" in
+  "") ;;
+  --text) TEXT_ONLY=1 ;;
+  *) echo "Unknown argument: $1 (the only one is --text)" >&2; exit 1 ;;
+esac
 
 VOICE_ID="{{CAVE_VOICE_ID}}"   # your Cave voice, see Voice in SKILL.md
 MODEL="eleven_v4"              # Eleven v4; the audio tags need v3 or later
@@ -14,7 +25,7 @@ STABILITY=0.0                  # 0.0 most expressive (default) · 0.5 holds the 
 PLAY_GAIN_DB=6.5
 CAVE_DIR="$(cygpath -u '{{CAVE_DIR}}' 2>/dev/null || echo '{{CAVE_DIR}}')"
 
-: "${ELEVENLABS_API_KEY:?ELEVENLABS_API_KEY is not set. Set it in your shell profile (on Windows, at user scope) and start a new Claude Code session.}"
+[ "$TEXT_ONLY" = 1 ] || : "${ELEVENLABS_API_KEY:?ELEVENLABS_API_KEY is not set. Set it in your shell profile (on Windows, at user scope) and start a new Claude Code session.}"
 command -v jq >/dev/null || { echo "jq is required: brew install jq / apt install jq / winget install jqlang.jq" >&2; exit 1; }
 
 # Resolve the input file the skill wrote (Windows temp differs from /tmp on some setups).
@@ -31,12 +42,31 @@ OUT="$(dirname "$IN")/claude_cave_output.mp3"
 SENT="$IN.last"
 mv -f "$IN" "$SENT"
 
-# Credit backstop: ElevenLabs bills per character, tags included.
-ABS_MAX_CHARS=1800
-CHARS=$(wc -m < "$SENT" | tr -d '[:space:]')
+# Backstop above the longest tier (--detailed, 4500). ElevenLabs bills per character, tags
+# included; v4 takes 10,000 per request, and 5000 plays in about 4.5 minutes, well inside the
+# 10-minute tool timeout. Counted with jq because wc -m counts bytes when no locale is set.
+ABS_MAX_CHARS=5000
+CHARS=$(jq -Rs 'length' < "$SENT")
 if [ "$CHARS" -gt "$ABS_MAX_CHARS" ]; then
   echo "Refusing to send: ${CHARS} characters, over the ${ABS_MAX_CHARS}-character cap. Rewrite it shorter." >&2
   exit 1
+fi
+
+# Log the read for "Keep him fresh" in PERSONALITY.md: keep the last eight, newest last.
+# A read that is already the newest entry (shown as text, then played later) isn't logged twice.
+log_read() {
+  mkdir -p "$CAVE_DIR"
+  local log="$CAVE_DIR/recent-reads.txt" flat
+  flat="$(tr '\n' ' ' < "$SENT")"
+  if [ -f "$log" ] && [ "$(tail -n 1 "$log" | cut -c13-)" = "$flat" ]; then return 0; fi
+  { [ -f "$log" ] && tail -n 7 "$log"; printf '%s  %s\n' "$(date +%F)" "$flat"; } > "$log.tmp"
+  mv "$log.tmp" "$log"
+}
+
+if [ "$TEXT_ONLY" = 1 ]; then
+  log_read
+  echo "Text only: ${CHARS} characters, logged. Nothing was sent to ElevenLabs."
+  exit 0
 fi
 
 # Send the JSON through stdin with non-ASCII escaped (jq -a). If it's passed as a curl
@@ -98,11 +128,7 @@ else
   fi
 fi
 
-# Log the read for "Keep him fresh" in PERSONALITY.md: keep the last eight, newest last.
-mkdir -p "$CAVE_DIR"
-LOG="$CAVE_DIR/recent-reads.txt"
-{ [ -f "$LOG" ] && tail -n 7 "$LOG"; printf '%s  %s\n' "$(date +%F)" "$(tr '\n' ' ' < "$SENT")"; } > "$LOG.tmp"
-mv "$LOG.tmp" "$LOG"
+log_read
 
 # Length of what played, so a read cut off by the tool timeout is obvious. Non-fatal.
 afinfo "$OUT" 2>/dev/null | grep -i 'estimated duration' \
